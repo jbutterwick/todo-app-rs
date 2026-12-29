@@ -1,4 +1,4 @@
-use crate::item::{Item, Status};
+use crate::item::{CheckItem, Item, Status};
 use crate::recur::rule::{Freq, NWeekday, Recurrence};
 use crate::recur::series::{Override, RecurringSeries, Snapshot};
 use crate::recur::store::SeriesStore;
@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 
 pub const HELP_TEXT: &str = "\
+ Enter          open checklist
  j / k  ↓ / ↑   move          a / +   add
  g / G          top / bottom  e       edit
  x / Space      toggle done   D       due date
@@ -20,12 +21,21 @@ pub const HELP_TEXT: &str = "\
  R              repeat todo   q       quit (saves)
  h / F1         this help";
 
+pub const CHECKLIST_HELP: &str = "\
+ Esc            back          a / +   add
+ j / k  ↓ / ↑   move          e       edit
+ g / G          top / bottom  r / -   remove
+ x / Space      toggle done   q       quit (saves)
+ o open   @ ongoing   ~ obsolete   i question";
+
 pub const CALENDAR_HINT: &str =
-	"←→/↑↓ move · [ ] month · j/k item · a add · R repeat · e/x/o/@/~/i/>/</D/r edit · c/Esc list";
+	"←→/↑↓ move · [ ] month · j/k item · Enter checklist · c/Esc list · a add · R repeat · h help";
+const LIST_HINT: &str = "undated todos · Enter checklist · c/Esc calendar · h help";
 
 #[derive(Clone, Copy)]
 pub enum Mode {
 	Normal,
+	Checklist(usize), // real parent index in todo.item_vec
 	Add,
 	Edit,
 	DatePicker,
@@ -130,6 +140,7 @@ pub struct App {
 	pub todo: Todo,
 	pub mode: Mode,
 	pub list_state: ListState,
+	pub checklist_state: ListState,
 	pub input: String,
 	pub filter: Option<Status>,
 	pub status_msg: String,
@@ -143,7 +154,7 @@ pub struct App {
 	pub store: SeriesStore,   // recurring series (sidecar todo.recur.toml)
 	pub builder: Option<RecurBuilder>, // active recurrence builder
 	popup_return: Mode,       // mode to restore when a popup closes
-	target: Option<usize>,    // real item index an Edit/DatePicker popup acts on
+	target: Option<usize>,                // todo or checklist entry index for the current popup
 	rec_target: Option<(u64, NaiveDate)>, // series + date a recurring Edit/Remove acts on
 	add_due: Option<NaiveDate>, // due date stamped onto a newly added item
 	theme_saved: usize,       // theme to revert to if the picker is cancelled
@@ -161,6 +172,7 @@ impl App {
 			store,
 			mode: Mode::Calendar, // calendar is the home view
 			list_state,
+			checklist_state: ListState::default(),
 			input: String::new(),
 			filter: None,
 			status_msg: String::from(CALENDAR_HINT),
@@ -184,29 +196,12 @@ impl App {
 		&self.themes[self.theme_idx]
 	}
 
-	/// True when the calendar is the active view behind any open popup, so a
-	/// popup opened from the calendar keeps the calendar (not the list) behind it.
-	pub fn background_is_calendar(&self) -> bool {
-		let view = if self.is_overlay() {
-			self.popup_return
-		} else {
-			self.mode
-		};
-		matches!(view, Mode::Calendar)
-	}
-
-	fn is_overlay(&self) -> bool {
-		matches!(
-			self.mode,
-			Mode::Add
-				| Mode::Edit
-				| Mode::DatePicker
-				| Mode::Help
-				| Mode::ConfirmRemove
-				| Mode::Theme
-				| Mode::Recurrence
-				| Mode::RecurRemove
-		)
+	/// The active view behind any open popup.
+	pub fn view(&self) -> Mode {
+		match self.mode {
+			Mode::Normal | Mode::Calendar | Mode::Checklist(_) => self.mode,
+			_ => self.popup_return,
+		}
 	}
 
 	pub fn items_due_on(&self, date: NaiveDate) -> Vec<usize> {
@@ -305,6 +300,7 @@ impl App {
 		}
 		match self.mode {
 			Mode::Normal => self.handle_normal(key),
+			Mode::Checklist(parent) => self.handle_checklist(parent, key),
 			Mode::Add | Mode::Edit => self.handle_text_input(key),
 			Mode::DatePicker => self.handle_datepicker(key),
 			Mode::Help => self.mode = self.popup_return, // any key closes, back to origin
@@ -319,6 +315,11 @@ impl App {
 	fn handle_normal(&mut self, key: KeyEvent) {
 		match key.code {
 			KeyCode::Char('q') => self.quit(),
+			KeyCode::Enter => {
+				if let Some(i) = self.selected_real() {
+					self.open_checklist(i);
+				}
+			}
 			KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
 			KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
 			KeyCode::Char('g') | KeyCode::Home => self.jump(false),
@@ -367,11 +368,71 @@ impl App {
 		}
 	}
 
+	fn open_checklist(&mut self, parent: usize) {
+		let entries = &self.todo.item_vec[parent].checklist;
+		self.checklist_state =
+			ListState::default().with_selected((!entries.is_empty()).then_some(0));
+		self.mode = Mode::Checklist(parent);
+		self.status_msg =
+			"Esc back · a add · x toggle · e edit · r remove · j/k move · h help".into();
+	}
+
+	fn handle_checklist(&mut self, parent: usize, key: KeyEvent) {
+		let item = &mut self.todo.item_vec[parent];
+		match key.code {
+			KeyCode::Esc => {
+				if item.due_date.is_some() {
+					self.mode = Mode::Calendar;
+					self.status_msg = CALENDAR_HINT.into();
+				} else {
+					self.mode = Mode::Normal;
+					self.status_msg = LIST_HINT.into();
+				}
+				return;
+			}
+			KeyCode::Char('q') => return self.quit(),
+			KeyCode::Char('h') | KeyCode::F(1) => return self.open_help(),
+			KeyCode::Char('a' | '+') => return self.open_add(None),
+			_ => {}
+		}
+
+		let selection = &mut self.checklist_state;
+		let Some(i) = selection.selected() else {
+			return;
+		};
+		let last = item.checklist.len() - 1;
+		match key.code {
+			KeyCode::Char('j') | KeyCode::Down => selection.select(Some((i + 1).min(last))),
+			KeyCode::Char('k') | KeyCode::Up => selection.select(Some(i.saturating_sub(1))),
+			KeyCode::Char('g') | KeyCode::Home => selection.select(Some(0)),
+			KeyCode::Char('G') | KeyCode::End => selection.select(Some(last)),
+			KeyCode::Char('e') => self.open_edit(i),
+			KeyCode::Char('r' | '-') => self.open_confirm_remove(i),
+			code => {
+				let state = &mut item.checklist[i].state;
+				match code {
+					KeyCode::Char('x' | ' ') => state.toggle_done(),
+					KeyCode::Char('o') => *state = Status::Open,
+					KeyCode::Char('@') => *state = Status::Ongoing,
+					KeyCode::Char('~') => *state = Status::Obsolete,
+					KeyCode::Char('i') => *state = Status::InQuestion,
+					_ => return,
+				}
+				self.save();
+			}
+		}
+	}
+
 	fn handle_text_input(&mut self, key: KeyEvent) {
 		match key.code {
 			KeyCode::Esc => self.close_popup(),
 			// in Add, Tab turns the in-progress todo into a repeating one
-			KeyCode::Tab if matches!(self.mode, Mode::Add) => self.add_to_builder(),
+			KeyCode::Tab
+				if matches!(self.mode, Mode::Add)
+					&& !matches!(self.popup_return, Mode::Checklist(_)) =>
+			{
+				self.add_to_builder()
+			}
 			KeyCode::Backspace => {
 				self.input.pop();
 			}
@@ -393,12 +454,26 @@ impl App {
 		self.mode = Mode::Recurrence; // popup_return preserved from open_add
 	}
 
+	pub fn removing_checklist(&self) -> bool {
+		!matches!(self.popup_return, Mode::Checklist(_))
+			&& self
+				.target
+				.is_some_and(|i| !self.todo.item_vec[i].checklist.is_empty())
+	}
+
 	fn handle_confirm(&mut self, key: KeyEvent) {
 		if matches!(key.code, KeyCode::Char('y')) {
 			if let Some(i) = self.target {
-				self.todo.remove(i);
-				self.clamp_selection();
-				self.clamp_due();
+				if let Mode::Checklist(parent) = self.popup_return {
+					let entries = &mut self.todo.item_vec[parent].checklist;
+					entries.remove(i);
+					self.checklist_state
+						.select(entries.len().checked_sub(1).map(|last| i.min(last)));
+				} else {
+					self.todo.remove(i);
+					self.clamp_selection();
+					self.clamp_due();
+				}
 				self.save();
 			}
 		}
@@ -412,7 +487,7 @@ impl App {
 			KeyCode::Esc | KeyCode::Char('c') => {
 				self.mode = Mode::Normal;
 				self.clamp_selection();
-				self.status_msg = String::from("undated todos · c/Esc calendar · h help");
+				self.status_msg = LIST_HINT.into();
 			}
 			// arrow keys move the calendar day cursor
 			KeyCode::Left => self.shift_days(-1),
@@ -427,6 +502,13 @@ impl App {
 			// add a todo due on the cursor date
 			KeyCode::Char('a') | KeyCode::Char('+') => self.open_add(Some(self.cursor)),
 			// everything below acts on the selected entry — same keys as the list view
+			KeyCode::Enter => match self.due_entry() {
+				Some(DayEntry::Item(i)) => self.open_checklist(i),
+				Some(DayEntry::Recurring { .. }) => {
+					self.status_msg = "Checklists are only available on one-off todos.".into();
+				}
+				None => {}
+			},
 			KeyCode::Char('e') => self.edit_due(),
 			KeyCode::Char('R') => self.open_builder(),
 			KeyCode::Char('D') => {
@@ -568,6 +650,11 @@ impl App {
 			// a selected one-off item: pre-fill from it and convert it on commit
 			Some(DayEntry::Item(i)) => {
 				let item = &self.todo.item_vec[i];
+				if !item.checklist.is_empty() {
+					self.status_msg =
+						"Can't repeat a todo with a checklist. Enter to view it.".into();
+					return;
+				}
 				let mut b = RecurBuilder::create(item.due_date.unwrap_or(self.cursor));
 				b.title = item.description.clone();
 				b.priority = item.priority;
@@ -822,7 +909,12 @@ impl App {
 
 	fn open_edit(&mut self, target: usize) {
 		self.target = Some(target);
-		self.input = self.todo.item_vec[target].description.clone();
+		self.input = match self.mode {
+			Mode::Checklist(parent) => self.todo.item_vec[parent].checklist[target]
+				.description
+				.clone(),
+			_ => self.todo.item_vec[target].description.clone(),
+		};
 		self.popup_return = self.mode;
 		self.mode = Mode::Edit;
 	}
@@ -843,7 +935,7 @@ impl App {
 	}
 
 	fn open_help(&mut self) {
-		self.popup_return = self.mode; // so closing returns to the list or calendar
+		self.popup_return = self.mode; // closing returns to the originating view
 		self.mode = Mode::Help;
 	}
 
@@ -858,8 +950,27 @@ impl App {
 
 	fn commit_input(&mut self) {
 		let text = self.input.trim().to_string();
-		match self.mode {
-			Mode::Add if !text.is_empty() => {
+		if text.is_empty() {
+			self.close_popup();
+			return;
+		}
+		match (self.mode, self.popup_return) {
+			(Mode::Add, Mode::Checklist(parent)) => {
+				let entries = &mut self.todo.item_vec[parent].checklist;
+				entries.push(CheckItem {
+					description: text,
+					state: Status::Open,
+				});
+				self.checklist_state.select(Some(entries.len() - 1));
+				self.save();
+			}
+			(Mode::Edit, Mode::Checklist(parent)) => {
+				if let Some(i) = self.target {
+					self.todo.item_vec[parent].checklist[i].description = text;
+					self.save();
+				}
+			}
+			(Mode::Add, _) => {
 				self.todo.add(text);
 				if let Some(d) = self.add_due {
 					self.todo.set_due_date(self.todo.item_vec.len() - 1, Some(d));
@@ -867,7 +978,7 @@ impl App {
 				self.clamp_selection();
 				self.save();
 			}
-			Mode::Edit if !text.is_empty() => match self.rec_target {
+			(Mode::Edit, _) => match self.rec_target {
 				// recurring: editing the title splits the series this-and-future
 				Some((sid, date)) => {
 					if let Some(new_id) = self.store.split(sid, date) {
@@ -954,9 +1065,89 @@ mod tests {
 	}
 
 	fn list_app(contents: &str) -> App {
-		let mut app = App::new(Todo::from_existing(contents, "/tmp/__x.xit".into()));
+		let mut app = App::new(Todo::from_existing(contents, "/tmp/__x.xit".into()).unwrap());
 		app.mode = Mode::Normal;
 		app
+	}
+
+	#[test]
+	fn checklist_follows_filtered_selection_and_saves_edits() {
+		let list = "[x]  done\n[ ]  first\n[ ]  second\n";
+		with_checklist_app(list, |app| {
+			for c in "cfj".chars() {
+				app.handle_key(key(c));
+			}
+			press(app, KeyCode::Enter);
+			assert!(matches!(app.mode, Mode::Checklist(2)));
+			app.handle_key(key('a'));
+			press(app, KeyCode::Tab);
+			assert!(matches!(app.mode, Mode::Add));
+			app.handle_key(key('A'));
+			press(app, KeyCode::Enter);
+			app.handle_key(key('x'));
+			app.handle_key(key('e'));
+			app.handle_key(key('B'));
+			press(app, KeyCode::Enter);
+			let file = &app.todo.file_path;
+			let saved = std::fs::read_to_string(file).unwrap();
+			assert_eq!(saved, format!("{list}  [x]  AB\n"));
+			let reopened = Todo::from_existing(&saved, file.clone()).unwrap();
+			assert_eq!(reopened.item_vec[2].checked_count(), 1);
+			press(app, KeyCode::Esc);
+			assert!(matches!(app.mode, Mode::Normal));
+			assert_eq!(app.selected_real(), Some(2));
+			assert_eq!(app.filter, Some(Status::Open));
+			app.handle_key(key('r'));
+			assert!(app.removing_checklist());
+			app.handle_key(key('n'));
+			assert_eq!(app.todo.item_vec[2].checked_count(), 1);
+		});
+	}
+
+	#[test]
+	fn checklist_removal_preserves_the_dated_parent_and_calendar_selection() {
+		let list = "[ ]  first -> 2026-06-19\n[ ]  second -> 2026-06-19\n";
+		with_checklist_app(&format!("{list}  [ ]  A\n  [x]  B\n"), |app| {
+			app.cursor = ymd(2026, 6, 19);
+			app.handle_key(key('j'));
+			app.handle_key(key('R'));
+			assert!(matches!(app.mode, Mode::Calendar));
+			assert!(app.builder.is_none());
+			press(app, KeyCode::Enter);
+			for c in "Grn".chars() {
+				app.handle_key(key(c));
+			}
+			assert_eq!(app.todo.item_vec[1].checklist.len(), 2);
+			app.handle_key(key('-'));
+			app.handle_key(key('y'));
+			assert_eq!(app.checklist_state.selected(), Some(0));
+			app.handle_key(key('r'));
+			app.handle_key(key('y'));
+			assert_eq!(app.checklist_state.selected(), None);
+			app.handle_key(key('a'));
+			app.handle_key(key(' '));
+			press(app, KeyCode::Enter);
+			assert!(app.todo.item_vec[1].checklist.is_empty());
+			assert_eq!(std::fs::read_to_string(&app.todo.file_path).unwrap(), list);
+			press(app, KeyCode::Esc);
+			assert!(matches!(app.mode, Mode::Calendar));
+			assert_eq!(app.due_item(), Some(1));
+			app.handle_key(key('R'));
+			assert!(matches!(app.mode, Mode::Recurrence));
+		});
+	}
+
+	// Isolate both the list and its recurrence sidecar for autosave tests.
+	fn with_checklist_app(contents: &str, test: impl FnOnce(&mut App)) {
+		let dir = std::env::temp_dir().join(format!(
+			"todo-checklist-{}-{:?}",
+			std::process::id(),
+			std::thread::current().id()
+		));
+		std::fs::create_dir(&dir).unwrap();
+		let file = dir.join("tasks.xit").to_string_lossy().into_owned();
+		test(&mut App::new(Todo::from_existing(contents, file).unwrap()));
+		std::fs::remove_dir_all(dir).unwrap();
 	}
 
 	#[test]
@@ -1317,7 +1508,9 @@ mod tests {
 
 	#[test]
 	fn pressing_R_on_a_dated_item_prefills_and_converts_it() {
-		let mut app = App::new(Todo::from_existing("[ ]  ! gym -> 2026-06-19\n", "/tmp/__rec.xit".into()));
+		let mut app = App::new(
+			Todo::from_existing("[ ]  ! gym -> 2026-06-19\n", "/tmp/__rec.xit".into()).unwrap(),
+		);
 		app.cursor = ymd(2026, 6, 19); // the item's due date
 		app.due_selected = 0; // the dated item is the selected entry
 		app.handle_key(key('R'));

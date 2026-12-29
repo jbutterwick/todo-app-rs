@@ -1,6 +1,6 @@
-use crate::item::{Item, Status};
+use crate::item::{CheckItem, Item, Status};
 use chrono::NaiveDate;
-use std::fs;
+use std::{fs, io};
 
 pub struct Todo {
 	pub item_vec: Vec<Item>,
@@ -15,16 +15,32 @@ impl Todo {
 		}
 	}
 
-	pub fn from_existing(existing_list: &str, file_path: String) -> Self {
-		let item_vec = existing_list
-			.lines()
-			.filter(|line| !line.is_empty())
-			.map(Item::parse_line)
-			.collect();
-		Self {
-			item_vec,
-			file_path,
+	pub fn from_existing(existing_list: &str, file_path: String) -> io::Result<Self> {
+		let mut todo = Self::new(file_path);
+		for (n, line) in existing_list.lines().enumerate() {
+			if line.trim().is_empty() {
+				continue;
+			}
+			let invalid = || {
+				io::Error::new(
+					io::ErrorKind::InvalidData,
+					format!("invalid todo or checklist entry on line {}", n + 1),
+				)
+			};
+			if let Some(child) = line.strip_prefix("  ") {
+				let parent = todo.item_vec.last_mut().ok_or_else(invalid)?;
+				// An entry's text is literal, even if it looks like a priority or date.
+				let (state, body) = Status::split_line(child).ok_or_else(invalid)?;
+				parent.checklist.push(CheckItem {
+					state,
+					description: body.trim().to_string(),
+				});
+			} else {
+				todo.item_vec
+					.push(Item::parse_line(line).ok_or_else(invalid)?);
+			}
 		}
+		Ok(todo)
 	}
 
 	pub fn save_to_file(&self) -> Result<(), String> {
@@ -58,11 +74,7 @@ impl Todo {
 
 	pub fn toggle_done(&mut self, index: usize) {
 		if let Some(item) = self.item_vec.get_mut(index) {
-			item.state = if item.state == Status::Checked {
-				Status::Open
-			} else {
-				Status::Checked
-			};
+			item.state.toggle_done();
 		}
 	}
 
@@ -182,8 +194,32 @@ mod tests {
 			"[@]  !! ship release -> 2026-07-01",
 			"[x]  fix a -> b mapping", // "->" in the description, no real date
 		] {
-			let item = Item::parse_line(line);
+			let item = Item::parse_line(line).unwrap();
 			assert_eq!(item.get_file_string(), line, "round trip changed {line:?}");
+		}
+	}
+
+	#[test]
+	fn checklist_round_trips_with_its_parent_even_after_sorting() {
+		let text = "[@]  !! Travel -> 2026-06-19\n  [x]  !! 出發 -> 2026-07-02\n  [?]  Bus";
+		let list = format!("[x]  Travel\n{text}\n");
+		let mut todo = Todo::from_existing(&list, "t.xit".into()).unwrap();
+		todo.sort();
+		assert_eq!(todo.item_vec.len(), 2);
+		assert_eq!(todo.item_vec[0].get_file_string(), text);
+		assert_eq!(todo.item_vec[0].checked_count(), 1);
+		assert_eq!(todo.item_vec[1].get_file_string(), "[x]  Travel");
+	}
+
+	#[test]
+	fn rejects_orphaned_nested_or_invalid_checklist_entries() {
+		for text in [
+			"  [ ]  no parent",
+			"[ ]  parent\n  [ ]  child\n    [ ]  too deep",
+			"[ ]  parent\n  [z]  invalid",
+			"[ ]  parent\n  ?",
+		] {
+			assert!(Todo::from_existing(text, "t.xit".into()).is_err());
 		}
 	}
 
@@ -193,7 +229,7 @@ mod tests {
 		t.add("buy milk".into());
 		t.adjust_priority(0, 2);
 		t.set_due_date(0, NaiveDate::from_ymd_opt(2026, 7, 1));
-		let parsed = Item::parse_line(&t.item_vec[0].get_file_string());
+		let parsed = Item::parse_line(&t.item_vec[0].get_file_string()).unwrap();
 		assert_eq!(parsed.description, "buy milk"); // no leading spaces / markers
 		assert_eq!(parsed.priority, 2);
 		assert_eq!(parsed.due_date, NaiveDate::from_ymd_opt(2026, 7, 1));

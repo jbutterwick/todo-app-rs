@@ -33,6 +33,7 @@ Act on the **selected** item with single keys (work in both views). Press `h`
       ~                obsolete              s       sort (status, priority, name)
       i                question              f       cycle status filter
       c / Esc          calendar ⇄ list       t       theme picker
+      Enter            open checklist
       h / F1           help                  q       quit (saves + exports TODO.md)
 
 In a popup: type the text, **Enter** to confirm, **Esc** to cancel.
@@ -41,6 +42,18 @@ The **due-date picker** (`D`) offers both a calendar and a text field. It opens
 in text mode — type `YYYY-MM-DD` (empty clears the date). Press **Tab** to switch
 to the calendar and pick a day with the arrow keys (`←`/`→` day, `↑`/`↓` week,
 `[`/`]` month); **Enter** sets whichever is active.
+
+## Checklists
+
+Select a one-off todo in either view and press **Enter**. Use `a` to add a step,
+`j` / `k` to move, `x` or Space to check it off, `e` to edit and `r` then `y`
+to remove it. The usual status keys work here too. **Esc** returns to the
+same todo. A count such as `(1/3)` shows your progress. You decide when to
+mark the parent done.
+
+Steps stay with the parent when you sort or move it to another date. Removing
+the parent also removes its steps. Recurring todos don't support checklists,
+so the app blocks conversion with `R` while a todo still has steps.
 
 ## Calendar (default view)
 
@@ -95,8 +108,7 @@ dated todos. On a selected occurrence:
 - `R` edits the rule this-and-future; `r` opens skip-one / this-and-future /
   whole-series.
 
-Rules live in a sidecar `todo.recur.toml` next to your `.xit` file; the `.xit`
-format itself is unchanged.
+Rules live in a sidecar `todo.recur.toml` next to your `.xit` file.
 
 ## File format (`.xit`)
 
@@ -106,6 +118,17 @@ optional `-> YYYY-MM-DD` due date.
       [ ]  open task
       [@]  !! ongoing task with priority -> 2026-07-01
       [x]  done task
+
+Checklist entries use two leading spaces immediately under their parent in
+both `.xit` and the `TODO.md` export. Each entry has a status and plain text,
+with no extra levels, priority or due date.
+
+      [ ]  Pack for Kyoto
+        [x]  Passport
+        [ ]  Camera
+
+Existing lists need no migration. Older versions of the app cannot read files
+that contain indented steps.
 
 Status markers: `[ ]` open, `[@]` ongoing, `[x]` done, `[~]` obsolete, `[?]` question.
 Priority is a run of `!` (more `!` = higher); `>` / `<` adjust it.
