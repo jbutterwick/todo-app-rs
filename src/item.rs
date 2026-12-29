@@ -31,6 +31,25 @@ impl Status {
 			_ => None,
 		}
 	}
+
+	pub fn split_line(line: &str) -> Option<(Self, &str)> {
+		let (prefix, rest) = line.split_at_checked(3)?;
+		Some((Self::from_str(prefix)?, rest))
+	}
+
+	pub fn toggle_done(&mut self) {
+		*self = if *self == Self::Checked {
+			Self::Open
+		} else {
+			Self::Checked
+		};
+	}
+}
+
+/// Checklist entries belong to their parent, with no separate date or sublist.
+pub struct CheckItem {
+	pub description: String,
+	pub state: Status,
 }
 
 pub struct Item {
@@ -38,6 +57,7 @@ pub struct Item {
 	pub state: Status,
 	pub due_date: Option<NaiveDate>,
 	pub priority: i8,
+	pub checklist: Vec<CheckItem>,
 }
 
 impl Item {
@@ -52,6 +72,7 @@ impl Item {
 			state,
 			due_date,
 			priority,
+			checklist: Vec::new(),
 		}
 	}
 
@@ -64,12 +85,8 @@ impl Item {
 			.ok()
 	}
 
-	pub fn parse_line(string: &str) -> Self {
-		let (status, rest) = string.split_at(3);
-		let state = match Status::from_str(status) {
-			Some(state) => state,
-			None => panic!("Invalid formatting at line: {status} {rest}\nItems should start with one of the following valid states: [ ], [@], [x], [~], [?]"),
-		};
+	pub fn parse_line(string: &str) -> Option<Self> {
+		let (state, rest) = Status::split_line(string)?;
 
 		// A trailing "-> <date>" is the due date — but only when it actually parses,
 		// so a description that itself contains "->" is left intact.
@@ -90,7 +107,14 @@ impl Item {
 			_ => (0, body.to_string()),
 		};
 
-		Self::new(description, state, due_date, priority)
+		Some(Self::new(description, state, due_date, priority))
+	}
+
+	pub fn checked_count(&self) -> usize {
+		self.checklist
+			.iter()
+			.filter(|entry| entry.state == Status::Checked)
+			.count()
 	}
 
 	pub(crate) fn suffix(&self) -> (String, String) {
@@ -112,7 +136,14 @@ impl Item {
 	pub fn get_file_string(&self) -> String {
 		let prefix = Status::as_str(&self.state);
 		let (priority, date_string) = self.suffix();
-		format!("{}{}{}{}", prefix, priority, &self.description, date_string)
+		let mut text = format!("{prefix}{priority}{}{date_string}", self.description);
+		for entry in &self.checklist {
+			text.push_str("\n  ");
+			text.push_str(entry.state.as_str());
+			text.push(' ');
+			text.push_str(&entry.description);
+		}
+		text
 	}
 }
 

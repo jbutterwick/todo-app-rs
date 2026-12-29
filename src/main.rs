@@ -16,8 +16,9 @@ fn main() -> std::io::Result<()> {
 		.unwrap_or_else(|| String::from("todo.xit"));
 
 	let todo = match std::fs::read_to_string(&file_path) {
-		Ok(existing) => Todo::from_existing(&existing, file_path),
-		Err(_) => Todo::new(file_path),
+		Ok(existing) => Todo::from_existing(&existing, file_path)?,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Todo::new(file_path),
+		Err(e) => return Err(e),
 	};
 
 	let mut terminal = tui::init()?;

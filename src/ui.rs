@@ -1,4 +1,4 @@
-use crate::app::{App, DayEntry, Mode, HELP_TEXT};
+use crate::app::{App, DayEntry, Mode, CHECKLIST_HELP, HELP_TEXT};
 use crate::item::{Item, Status};
 use crate::recur::rule::Freq;
 use crate::recur::series::RecurringSeries;
@@ -23,10 +23,10 @@ pub fn ui(frame: &mut Frame, app: &mut App) {
 	let [main_area, status_area] =
 		Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
 
-	if app.background_is_calendar() {
-		render_calendar(frame, app, main_area, &theme);
-	} else {
-		render_list(frame, app, main_area, &theme);
+	match app.view() {
+		Mode::Calendar => render_calendar(frame, app, main_area, &theme),
+		Mode::Checklist(parent) => render_checklist(frame, app, parent, main_area, &theme),
+		_ => render_list(frame, app, main_area, &theme),
 	}
 
 	frame.render_widget(
@@ -35,7 +35,9 @@ pub fn ui(frame: &mut Frame, app: &mut App) {
 	);
 
 	// text-entry popups also place the terminal cursor after the input
+	let checklist = matches!(app.view(), Mode::Checklist(_));
 	let input_area = match app.mode {
+		Mode::Add if checklist => Some(popup(frame, "Add checklist item", &app.input, &theme)),
 		Mode::Add => Some(popup(frame, "Add item — Tab: make repeating", &app.input, &theme)),
 		Mode::Edit => Some(popup(frame, "Edit", &app.input, &theme)),
 		Mode::DatePicker => {
@@ -43,11 +45,17 @@ pub fn ui(frame: &mut Frame, app: &mut App) {
 			None
 		}
 		Mode::Help => {
-			popup(frame, "Help — any key closes", HELP_TEXT, &theme);
+			let help = if checklist { CHECKLIST_HELP } else { HELP_TEXT };
+			popup(frame, "Help — any key closes", help, &theme);
 			None
 		}
 		Mode::ConfirmRemove => {
-			popup(frame, "Remove?", "y = yes, any other key = no", &theme);
+			let title = if app.removing_checklist() {
+				"Remove todo and checklist?"
+			} else {
+				"Remove?"
+			};
+			popup(frame, title, "y = yes, any other key = no", &theme);
 			None
 		}
 		Mode::Theme => {
@@ -67,7 +75,7 @@ pub fn ui(frame: &mut Frame, app: &mut App) {
 			);
 			None
 		}
-		Mode::Normal | Mode::Calendar => None,
+		Mode::Normal | Mode::Calendar | Mode::Checklist(_) => None,
 	};
 	if let Some(area) = input_area {
 		let cursor_x = (area.x + 1 + app.input.chars().count() as u16)
@@ -107,6 +115,36 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
 		.block(themed_block(theme, title))
 		.highlight_style(highlight(theme));
 	frame.render_stateful_widget(list, area, &mut app.list_state);
+}
+
+fn render_checklist(frame: &mut Frame, app: &mut App, parent: usize, area: Rect, theme: &Theme) {
+	let item = &app.todo.item_vec[parent];
+	let title = format!(
+		" Checklist {}/{} — {} ",
+		item.checked_count(),
+		item.checklist.len(),
+		item.description
+	);
+	let block = themed_block(theme, title);
+	if item.checklist.is_empty() {
+		frame.render_widget(
+			Paragraph::new("Press a to add a checklist item").block(block),
+			area,
+		);
+		return;
+	}
+	let rows = item.checklist.iter().map(|entry| {
+		ListItem::new(task_line(
+			&entry.state,
+			&entry.description,
+			" ".into(),
+			theme,
+		))
+	});
+	let list = List::new(rows)
+		.block(block)
+		.highlight_style(highlight(theme));
+	frame.render_stateful_widget(list, area, &mut app.checklist_state);
 }
 
 fn render_calendar(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
@@ -378,9 +416,20 @@ fn status_style(msg: &str, theme: &Theme) -> Style {
 
 /// Render an item as a styled line, reusing the same prefix/suffix the file uses.
 fn item_line(item: &Item, theme: &Theme) -> Line<'static> {
-	let prefix = item.state.as_str();
 	let (prio, date) = item.suffix();
-	let (prefix_color, desc_style) = match item.state {
+	let mut line = task_line(&item.state, &item.description, prio, theme);
+	if !item.checklist.is_empty() {
+		line.push_span(Span::styled(
+			format!(" ({}/{})", item.checked_count(), item.checklist.len()),
+			Style::default().fg(theme.accent),
+		));
+	}
+	line.push_span(date);
+	line
+}
+
+fn task_line(state: &Status, description: &str, prio: String, theme: &Theme) -> Line<'static> {
+	let (prefix_color, desc_style) = match state {
 		Status::Open => (theme.open, Style::default()),
 		Status::InQuestion => (theme.question, Style::default()),
 		Status::Ongoing => (theme.ongoing, Style::default()),
@@ -393,15 +442,18 @@ fn item_line(item: &Item, theme: &Theme) -> Line<'static> {
 		Status::Obsolete => (theme.obsolete, Style::default().fg(theme.muted)),
 	};
 	Line::from(vec![
-		Span::styled(prefix.to_string(), Style::default().fg(prefix_color)),
+		Span::styled(state.as_str(), Style::default().fg(prefix_color)),
 		Span::raw(prio),
-		Span::styled(item.description.clone(), desc_style),
-		Span::raw(date),
+		Span::styled(description.to_owned(), desc_style),
 	])
 }
 
 fn popup(frame: &mut Frame, title: &str, body: &str, theme: &Theme) -> Rect {
-	let area = centered_rect(60, 30, frame.area());
+	let area = if body.contains('\n') {
+		centered_fixed(54, body.lines().count() as u16 + 2, frame.area())
+	} else {
+		centered_rect(60, 30, frame.area())
+	};
 	frame.render_widget(Clear, area);
 	frame.render_widget(
 		Paragraph::new(body).block(themed_block(theme, format!(" {title} "))),
@@ -448,7 +500,7 @@ mod tests {
 
 	#[test]
 	fn renders_items() {
-		let todo = Todo::from_existing("[ ]  fix dates\n[@] !! ship\n", "t.xit".into());
+		let todo = Todo::from_existing("[ ]  fix dates\n[@] !! ship\n", "t.xit".into()).unwrap();
 		let mut app = App::new(todo);
 		app.mode = Mode::Normal; // the undated list view (calendar is the default)
 		let out = render(&mut app);
@@ -457,8 +509,26 @@ mod tests {
 	}
 
 	#[test]
+	fn checklist_progress_and_add_popup_stay_with_the_selected_todo() {
+		use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+		let todo =
+			Todo::from_existing("[ ]  Travel\n  [x]  Bag\n[ ]  Mail\n", "t.xit".into()).unwrap();
+		let mut app = App::new(todo);
+		app.mode = Mode::Normal;
+		let out = render(&mut app);
+		assert!(out.contains("Travel (1/1)"));
+		assert!(!out.contains("Bag") && !out.contains("(0/0)"));
+		for code in [KeyCode::Enter, KeyCode::Char('a')] {
+			app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+		}
+		let out = render(&mut app);
+		assert!(out.contains("Checklist 1/1") && out.contains("Bag"));
+		assert!(out.contains("Add checklist item") && !out.contains("repeating"));
+	}
+
+	#[test]
 	fn popup_renders_without_panicking() {
-		let todo = Todo::from_existing("[ ]  fix dates\n", "t.xit".into());
+		let todo = Todo::from_existing("[ ]  fix dates\n", "t.xit".into()).unwrap();
 		let mut app = App::new(todo);
 		app.mode = Mode::Add;
 		app.input = "new task".into();
@@ -469,7 +539,8 @@ mod tests {
 
 	#[test]
 	fn calendar_renders_month_and_due_items() {
-		let todo = Todo::from_existing("[@]  !! ship release -> 2026-06-19\n", "t.xit".into());
+		let todo =
+			Todo::from_existing("[@]  !! ship release -> 2026-06-19\n", "t.xit".into()).unwrap();
 		let mut app = App::new(todo);
 		app.mode = Mode::Calendar;
 		app.cursor = NaiveDate::from_ymd_opt(2026, 6, 19).unwrap();
@@ -499,7 +570,7 @@ mod tests {
 	#[test]
 	fn add_popup_opened_from_calendar_keeps_calendar_behind() {
 		use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-		let todo = Todo::from_existing("[@]  !! ship -> 2026-06-19\n", "t.xit".into());
+		let todo = Todo::from_existing("[@]  !! ship -> 2026-06-19\n", "t.xit".into()).unwrap();
 		let mut app = App::new(todo); // calendar is the default view
 		app.cursor = NaiveDate::from_ymd_opt(2026, 6, 19).unwrap();
 		let press = |app: &mut App, c| app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -511,7 +582,7 @@ mod tests {
 
 	#[test]
 	fn date_picker_renders_calendar_and_text() {
-		let todo = Todo::from_existing("[ ]  task\n", "t.xit".into());
+		let todo = Todo::from_existing("[ ]  task\n", "t.xit".into()).unwrap();
 		let mut app = App::new(todo);
 		app.mode = Mode::DatePicker;
 		app.pick_cursor = NaiveDate::from_ymd_opt(2026, 6, 19).unwrap();
